@@ -2,20 +2,26 @@
 video_analyzer.py
 
 Downloads a video from Telegram, extracts evenly-spaced frames,
-and sends them to Claude vision to understand what the video is about.
-Returns a structured description + search keywords.
+and sends them to Groq (LLaMA 3.2 Vision) to understand what the
+video is about. Returns a structured description + search keywords.
+
+Groq free tier: https://console.groq.com
+Model used: llama-3.2-11b-vision-preview (free)
 """
 
 import os
 import base64
 import tempfile
+import json
+import re
 import logging
 import cv2
-import anthropic
+from groq import Groq
 
 logger = logging.getLogger(__name__)
 
-FRAMES_TO_EXTRACT = int(os.getenv("FRAMES_TO_EXTRACT", "6"))
+FRAMES_TO_EXTRACT = int(os.getenv("FRAMES_TO_EXTRACT", "3"))  # Groq supports multiple images per request
+GROQ_MODEL = os.getenv("GROQ_VISION_MODEL", "llama-3.2-11b-vision-preview")
 
 
 def _extract_frames(video_path: str, num_frames: int) -> list[str]:
@@ -30,14 +36,13 @@ def _extract_frames(video_path: str, num_frames: int) -> list[str]:
         cap.release()
         raise ValueError("Could not read any frames from the video.")
 
-    # Pick evenly-spaced indices, always including first and last
-    indices = set()
-    indices.add(0)
-    indices.add(total_frames - 1)
-    step = max(1, total_frames // (num_frames - 1))
-    for i in range(0, total_frames, step):
-        indices.add(i)
-    indices = sorted(indices)[:num_frames]
+    # Pick evenly-spaced indices across the whole video
+    if num_frames == 1 or total_frames == 1:
+        indices = [total_frames // 2]  # middle frame only
+    else:
+        step = total_frames / num_frames
+        indices = [int(step * i + step / 2) for i in range(num_frames)]
+        indices = [min(idx, total_frames - 1) for idx in indices]
 
     frames_b64 = []
     for idx in indices:
@@ -54,7 +59,7 @@ def _extract_frames(video_path: str, num_frames: int) -> list[str]:
 
 def analyze_video(video_bytes: bytes) -> dict:
     """
-    Analyze video bytes using Claude vision.
+    Analyze video bytes using Groq LLaMA Vision (free tier).
 
     Returns:
         {
@@ -64,7 +69,7 @@ def analyze_video(video_bytes: bytes) -> dict:
             "search_query": str,      # ready-to-use YouTube search string
         }
     """
-    client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+    client = Groq(api_key=os.environ["GROQ_API_KEY"])
 
     # Write bytes to a temp file so OpenCV can read it
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
@@ -79,7 +84,7 @@ def analyze_video(video_bytes: bytes) -> dict:
     if not frames_b64:
         raise ValueError("No frames could be extracted from the video.")
 
-    # Build the message content: one image block per frame + instruction
+    # Build message content: interleave frame images with labels
     content = []
     for i, frame_b64 in enumerate(frames_b64):
         content.append({
@@ -87,49 +92,50 @@ def analyze_video(video_bytes: bytes) -> dict:
             "text": f"Frame {i + 1} of {len(frames_b64)}:"
         })
         content.append({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": "image/jpeg",
-                "data": frame_b64,
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:image/jpeg;base64,{frame_b64}",
             },
         })
 
     content.append({
         "type": "text",
         "text": (
-            "These are evenly-spaced frames from a video the user sent me.\n\n"
-            "Please analyze them carefully and respond with a JSON object (no markdown fences) "
-            "containing exactly these fields:\n"
+            "These are evenly-spaced frames sampled from a video.\n\n"
+            "Analyze the frames carefully and respond with ONLY a raw JSON object "
+            "(no markdown, no code fences, no extra text) with exactly these fields:\n"
             "{\n"
             '  "description": "<2-3 sentence summary of what the video is about>",\n'
-            '  "keywords": ["<keyword1>", "<keyword2>", ...],  // 5 to 10 specific keywords\n'
-            '  "category": "<single word or short phrase, e.g. cooking, gaming, travel, music, sports>",\n'
-            '  "search_query": "<best YouTube search query to find similar videos>"\n'
+            '  "keywords": ["<keyword1>", "<keyword2>", ...],\n'
+            '  "category": "<single word or short phrase, e.g. cooking, gaming, travel, music, sports, tech>",\n'
+            '  "search_query": "<the best YouTube search query to find more videos like this>"\n'
             "}\n\n"
-            "Be as specific as possible. For example, instead of 'sports', say 'NBA basketball highlights'."
+            "Be specific. Instead of 'sports', say 'NBA basketball dunks'. "
+            "Instead of 'food', say 'Korean street food mukbang'. "
+            "Output ONLY the JSON object."
         ),
     })
 
-    response = client.messages.create(
-        model="claude-sonnet-4-6",
-        max_tokens=512,
+    response = client.chat.completions.create(
+        model=GROQ_MODEL,
         messages=[{"role": "user", "content": content}],
+        max_tokens=512,
+        temperature=0.3,
     )
 
-    raw = response.content[0].text.strip()
+    raw = response.choices[0].message.content.strip()
+    logger.debug("Groq raw response: %s", raw)
 
-    # Parse JSON - Claude should return clean JSON per the prompt
-    import json
+    # Parse JSON — strip markdown fences if present
+    raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.MULTILINE).strip()
     try:
-        result = json.loads(raw)
+        result = json.loads(raw_clean)
     except json.JSONDecodeError:
-        # Fallback: extract JSON block if Claude wrapped it anyway
-        import re
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        # Last resort: grab first {...} block
+        match = re.search(r"\{.*\}", raw_clean, re.DOTALL)
         if match:
             result = json.loads(match.group())
         else:
-            raise ValueError(f"Claude did not return valid JSON. Raw response:\n{raw}")
+            raise ValueError(f"Model did not return valid JSON.\nRaw response:\n{raw}")
 
     return result
